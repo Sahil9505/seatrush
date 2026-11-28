@@ -21,3 +21,4 @@ D10. takeSeat runs BEFORE the registration insert. Reason: InnoDB FK check takes
 D11. Pivot: SeatRush becomes a train seat booking engine; docs/SPEC.md is the source of truth. Course version tagged v1-course-registration. Supersedes D2 (counter claim), D3 (row reuse) and D6 (FIFO waitlist). D1, D4, D5, D7, D9 and D10 still apply (D8: counters become seat masks).
 D12. Migrations squashed: V1__init.sql is replaced by the train schema. Allowed because nothing is deployed; dev DBs are recreated.
 D13. Course-version T09 baseline skipped; the k6 harness is built once for the train version (K1).
+D14. Idempotency keys are scoped per user: PRIMARY KEY (user_id, idem_key), added by migration V2. D5 stands. Reason: a global key lets one user's string block everyone else's.
