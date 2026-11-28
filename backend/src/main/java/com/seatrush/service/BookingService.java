@@ -49,11 +49,15 @@ public class BookingService {
 
     private record SeatInfo(long id, String coach, int seatNo) {}
 
+    public BookingResponse book(Long userId, BookingRequest request) {
+        return book(userId, null, request);
+    }
+
     /**
      * Books a seat on a journey for the requested stop range.
      * The attempt loop itself is NOT transactional.
      */
-    public BookingResponse book(Long userId, BookingRequest request) {
+    public BookingResponse book(Long userId, String idempotencyKey, BookingRequest request) {
         // 1. Validate: journey exists (404)
         Journey journey = journeyRepository.findById(request.journeyId())
             .orElseThrow(() -> new JourneyNotFoundException("Journey not found: " + request.journeyId()));
@@ -149,6 +153,7 @@ public class BookingService {
                 return bookingAttemptService.tryAllocate(
                     journey.getId(),
                     userId,
+                    idempotencyKey,
                     from,
                     to,
                     chosenSeat.id(),
@@ -158,13 +163,9 @@ public class BookingService {
                 );
             } catch (DuplicateKeyException e) {
                 // c. On a duplicate-key error: that seat has a committed conflicting row, so add it to triedSeats, roll back, go to (a).
-                // Every duplicate-key failure removes one seat from consideration, so a request needs at most
-                // seatCount attempts and SOLD_OUT is exact.
                 triedSeats.add(chosenSeat.id());
             } catch (DataIntegrityViolationException e) {
                 if (isDuplicateKeyViolation(e)) {
-                    // Every duplicate-key failure removes one seat from consideration, so a request needs at most
-                    // seatCount attempts and SOLD_OUT is exact.
                     triedSeats.add(chosenSeat.id());
                 } else {
                     throw e;

@@ -91,12 +91,13 @@ CREATE TABLE IF NOT EXISTS seat_allocations (
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
-  idem_key        VARCHAR(64) NOT NULL PRIMARY KEY,
   user_id         BIGINT      NOT NULL,
+  idem_key        VARCHAR(64) NOT NULL,
   request_hash    CHAR(64)    NOT NULL,
   response_status INT,
   response_body   TEXT,
   created_at      TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, idem_key),
   CONSTRAINT fk_ik_user FOREIGN KEY (user_id) REFERENCES users(id)
 );
 

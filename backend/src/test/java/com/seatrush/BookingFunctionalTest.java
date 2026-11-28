@@ -51,6 +51,7 @@ class BookingFunctionalTest {
 
     @BeforeEach
     void setUp() {
+        jdbcTemplate.update("DELETE FROM idempotency_keys");
         jdbcTemplate.update("DELETE FROM seat_allocations");
         jdbcTemplate.update("DELETE FROM bookings");
         jdbcTemplate.update("DELETE FROM journeys");
@@ -168,6 +169,7 @@ class BookingFunctionalTest {
     private HttpHeaders authHeaders(String token) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("Idempotency-Key", java.util.UUID.randomUUID().toString());
         if (token != null) {
             headers.setBearerAuth(token);
         }

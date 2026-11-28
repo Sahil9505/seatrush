@@ -3,17 +3,19 @@ package com.seatrush.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.IdClass;
 import jakarta.persistence.Table;
-import java.sql.Types;
 import java.time.Instant;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 @Entity
 @Table(name = "idempotency_keys")
+@IdClass(IdempotencyKeyId.class)
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
@@ -21,13 +23,14 @@ import org.hibernate.annotations.JdbcTypeCode;
 public class IdempotencyKey {
 
     @Id
-    @Column(name = "idem_key", length = 64)
-    private String idemKey;
-
     @Column(name = "user_id", nullable = false)
     private Long userId;
 
-    @JdbcTypeCode(Types.CHAR)
+    @Id
+    @Column(name = "idem_key", length = 64, nullable = false)
+    private String idemKey;
+
+    @JdbcTypeCode(SqlTypes.CHAR)
     @Column(name = "request_hash", length = 64, nullable = false)
     private String requestHash;
 

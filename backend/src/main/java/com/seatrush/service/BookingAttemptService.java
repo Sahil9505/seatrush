@@ -1,5 +1,7 @@
 package com.seatrush.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.seatrush.dto.BookingResponse;
 import com.seatrush.entity.BookingStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,9 +26,11 @@ public class BookingAttemptService {
     private static final String PNR_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
     private final JdbcTemplate jdbcTemplate;
+    private final ObjectMapper objectMapper;
 
-    public BookingAttemptService(JdbcTemplate jdbcTemplate) {
+    public BookingAttemptService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
+        this.objectMapper = objectMapper;
     }
 
     private String generatePnr() {
@@ -38,9 +42,7 @@ public class BookingAttemptService {
     }
 
     /**
-     * Executes in ONE new isolated transaction.
-     * Inserts the booking (HELD, hold_expires_at via TIMESTAMPADD(MINUTE, 10, NOW()) in SQL),
-     * then inserts the seat_allocations rows in ASCENDING segment_index order.
+     * Overload for direct callers without idempotency key.
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public BookingResponse tryAllocate(
@@ -53,12 +55,37 @@ public class BookingAttemptService {
             int seatNo,
             BigDecimal price
     ) {
+        return tryAllocate(journeyId, userId, null, fromStopIndex, toStopIndex, seatId, coach, seatNo, price);
+    }
+
+    /**
+     * Executes in ONE new isolated transaction.
+     * Inserts the booking (HELD, hold_expires_at via TIMESTAMPADD(MINUTE, 10, NOW()) in SQL),
+     * then inserts the seat_allocations rows in ASCENDING segment_index order.
+     *
+     * Note on step 4: the booking and its stored response must commit atomically;
+     * a crash between them would let a retry create a second booking.
+     *
+     * Note: the Redis in-flight lock from SPEC section 8 is added in B05 on top of this.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public BookingResponse tryAllocate(
+            long journeyId,
+            long userId,
+            String idemKey,
+            int fromStopIndex,
+            int toStopIndex,
+            long seatId,
+            String coach,
+            int seatNo,
+            BigDecimal price
+    ) {
         String pnr = generatePnr();
         KeyHolder keyHolder = new GeneratedKeyHolder();
 
         String insertBookingSql =
-            "INSERT INTO bookings (pnr, user_id, journey_id, from_stop_index, to_stop_index, status, seat_id, price, hold_expires_at) " +
-            "VALUES (?, ?, ?, ?, ?, 'HELD', ?, ?, TIMESTAMPADD(MINUTE, 10, NOW()))";
+            "INSERT INTO bookings (pnr, user_id, journey_id, from_stop_index, to_stop_index, status, seat_id, price, hold_expires_at, idempotency_key) " +
+            "VALUES (?, ?, ?, ?, ?, 'HELD', ?, ?, TIMESTAMPADD(MINUTE, 10, NOW()), ?)";
 
         jdbcTemplate.update(con -> {
             PreparedStatement ps = con.prepareStatement(
@@ -72,6 +99,7 @@ public class BookingAttemptService {
             ps.setInt(5, toStopIndex);
             ps.setLong(6, seatId);
             ps.setBigDecimal(7, price);
+            ps.setString(8, idemKey);
             return ps;
         }, keyHolder);
 
@@ -111,7 +139,7 @@ public class BookingAttemptService {
             bookingId
         );
 
-        return new BookingResponse(
+        BookingResponse response = new BookingResponse(
             bookingId,
             pnr,
             BookingStatus.HELD,
@@ -121,5 +149,20 @@ public class BookingAttemptService {
             holdExpiresAt,
             price
         );
+
+        // Atomically write response_status=201 and response_body inside this same transaction
+        if (idemKey != null) {
+            try {
+                String responseBody = objectMapper.writeValueAsString(response);
+                jdbcTemplate.update(
+                    "UPDATE idempotency_keys SET response_status = 201, response_body = ? WHERE user_id = ? AND idem_key = ?",
+                    responseBody, userId, idemKey
+                );
+            } catch (JsonProcessingException e) {
+                throw new RuntimeException("Failed to serialize BookingResponse for idempotency completion", e);
+            }
+        }
+
+        return response;
     }
 }
