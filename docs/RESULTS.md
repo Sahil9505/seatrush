@@ -19,8 +19,8 @@ Ideal result: exactly 10 bookings and 0 double-allocated seat-segments (50 seat-
 | B02 naive, no unique constraint | 2 | 100 | 0 | n/a | 25 of 50 |
 | B02 naive, no unique constraint | 3 | 82 | 18 | n/a | 50 of 50 |
 | B02 naive, with unique constraint | 1 | 6 | 0 | 94 | 0 |
-| B03 DB-correct (retry loop + composite PK) | 5 rounds x 3 scenarios | asserted by tests: exactly 10 HELD, 90 SOLD_OUT, 0 double-allocated seat-segments | all green |
-| B03 logic with the PK dropped (break-it, round 1) | Test 1 and Test 3: 100 HELD (expected 10); Test 2: 47 double-allocated seat-segments | the guard, not the logic, prevents double allocation |
+| B03 DB-correct (retry loop + composite PK) | 5 rounds, all green | 10 | 90 | n/a | 0 |
+| B03 logic, PK dropped (break-it) | round 1 | 100 (Test 1 and 3; expected 10) | 0 | n/a | 47 (Test 2) |
 | B05 Redis-gated |  |  |  |  |  |
 
 Notes:

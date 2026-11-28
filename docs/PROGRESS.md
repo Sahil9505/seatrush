@@ -9,6 +9,8 @@
 1. B04 Idempotency (SPEC 8)
 
 ## Known issues: none
+## Known issues
+- Same user, two simultaneous requests with different keys can both pass the overlap check. B04 covers retries of the same request only.
 
 ## Last session summary
 - B03 done: portable SQL expiry, 10-char PNR, 409 handling, 3 retries, break-it verified.
