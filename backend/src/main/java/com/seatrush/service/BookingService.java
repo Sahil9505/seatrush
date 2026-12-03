@@ -161,6 +161,9 @@ public class BookingService {
                     chosenSeat.seatNo(),
                     price
                 );
+            } catch (ConflictingBookingException e) {
+                // Must propagate out of the retry loop (not be retried), transaction rolls back and releases lock
+                throw e;
             } catch (DuplicateKeyException e) {
                 // c. On a duplicate-key error: that seat has a committed conflicting row, so add it to triedSeats, roll back, go to (a).
                 triedSeats.add(chosenSeat.id());

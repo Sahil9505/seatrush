@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.seatrush.dto.BookingResponse;
 import com.seatrush.entity.BookingStatus;
+import com.seatrush.exception.ConflictingBookingException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
@@ -80,6 +81,24 @@ public class BookingAttemptService {
             int seatNo,
             BigDecimal price
     ) {
+        // Lock order rule: user row first, then booking and allocation rows, always (D15).
+        // Acquire exclusive per-user lock to serialize bookings per user and prevent concurrent overlap race conditions.
+        jdbcTemplate.queryForObject("SELECT id FROM users WHERE id = ? FOR UPDATE", Long.class, userId);
+
+        // Authoritative overlap check inside the user-locked transaction:
+        // Check for active CONFIRMED or non-expired HELD bookings overlapping this journey and range
+        Integer activeOverlaps = jdbcTemplate.queryForObject(
+            "SELECT COUNT(*) FROM bookings " +
+            "WHERE user_id = ? AND journey_id = ? " +
+            "  AND (status = 'CONFIRMED' OR (status = 'HELD' AND (hold_expires_at IS NULL OR hold_expires_at > NOW()))) " +
+            "  AND from_stop_index < ? AND to_stop_index > ?",
+            Integer.class,
+            userId, journeyId, toStopIndex, fromStopIndex
+        );
+        if (activeOverlaps != null && activeOverlaps > 0) {
+            throw new ConflictingBookingException("User already has an overlapping active booking on this journey");
+        }
+
         String pnr = generatePnr();
         KeyHolder keyHolder = new GeneratedKeyHolder();
 
