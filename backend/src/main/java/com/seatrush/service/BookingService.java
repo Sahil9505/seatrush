@@ -6,14 +6,24 @@ import com.seatrush.dto.BookingResponse;
 import com.seatrush.entity.Journey;
 import com.seatrush.entity.JourneyStatus;
 import com.seatrush.exception.ConflictingBookingException;
+import com.seatrush.exception.GateUnavailableException;
 import com.seatrush.exception.InvalidRouteException;
 import com.seatrush.exception.JourneyNotFoundException;
 import com.seatrush.exception.JourneyNotOpenException;
 import com.seatrush.exception.LockTimeoutException;
 import com.seatrush.exception.SoldOutException;
+import com.seatrush.redisgate.RedisSeatGate;
+import com.seatrush.redisgate.SeatMaskService;
 import com.seatrush.repository.JourneyRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.ConcurrencyFailureException;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DeadlockLoserDataAccessException;
 import org.springframework.dao.DuplicateKeyException;
@@ -29,22 +39,40 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Service
 public class BookingService {
 
+    private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+    private static final int MAX_LOCK_TIMEOUT_RETRIES = 3;
+
     private final JourneyRepository journeyRepository;
     private final BookingAttemptService bookingAttemptService;
     private final JdbcTemplate jdbcTemplate;
+    private final ObjectProvider<RedisSeatGate> redisSeatGateProvider;
+    private final SeatMaskService seatMaskService;
+    private final String bookingGate;
+    private final Counter driftCounter;
 
     public BookingService(
             JourneyRepository journeyRepository,
             BookingAttemptService bookingAttemptService,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            ObjectProvider<RedisSeatGate> redisSeatGateProvider,
+            SeatMaskService seatMaskService,
+            MeterRegistry meterRegistry,
+            @Value("${seatrush.booking.gate:db}") String bookingGate
     ) {
         this.journeyRepository = journeyRepository;
         this.bookingAttemptService = bookingAttemptService;
         this.jdbcTemplate = jdbcTemplate;
+        this.redisSeatGateProvider = redisSeatGateProvider;
+        this.seatMaskService = seatMaskService;
+        this.bookingGate = bookingGate;
+        this.driftCounter = Counter.builder("seatrush.redis.drift")
+                .description("Count of seat allocations where Redis granted a seat that MySQL rejected as duplicate")
+                .register(meterRegistry);
     }
 
     private record SeatInfo(long id, String coach, int seatNo) {}
@@ -84,6 +112,12 @@ public class BookingService {
             throw new InvalidRouteException("Invalid stop range [" + from + ", " + to + "] for stopCount " + stopCount);
         }
 
+        boolean useRedisGate = "redis".equalsIgnoreCase(bookingGate);
+        if (useRedisGate && (stopCount - 1) > RedisSeatGate.MAX_SEGMENTS) {
+            throw new IllegalStateException(
+                    "Redis gate supports at most " + RedisSeatGate.MAX_SEGMENTS + " segments, got " + (stopCount - 1));
+        }
+
         // Validate: user has no overlapping HELD/CONFIRMED booking on this journey (409)
         Integer activeOverlaps = jdbcTemplate.queryForObject(
             "SELECT COUNT(*) FROM bookings " +
@@ -110,6 +144,149 @@ public class BookingService {
         }
 
         BigDecimal price = BigDecimal.valueOf((to - from) * 50.0).setScale(2, RoundingMode.HALF_UP);
+
+        if (useRedisGate) {
+            return bookWithRedisGate(journey.getId(), userId, idempotencyKey, from, to, reqMask, seats, price);
+        }
+        return bookWithDbGate(journey.getId(), userId, idempotencyKey, from, to, reqMask, seats, price);
+    }
+
+    private BookingResponse bookWithRedisGate(
+            long journeyId,
+            Long userId,
+            String idempotencyKey,
+            int from,
+            int to,
+            long reqMask,
+            List<SeatInfo> seats,
+            BigDecimal price
+    ) {
+        RedisSeatGate gate = redisSeatGateProvider.getIfAvailable();
+        if (gate == null) {
+            throw new GateUnavailableException("Redis seat gate is configured but unavailable");
+        }
+
+        Map<Long, SeatInfo> seatById = new HashMap<>(seats.size());
+        for (SeatInfo seat : seats) {
+            seatById.put(seat.id(), seat);
+        }
+
+        Set<Long> excludedSeatIds = new HashSet<>();
+        int lockTimeoutRetries = 0;
+
+        while (true) {
+            RedisSeatGate.AllocateResult alloc;
+            try {
+                alloc = gate.allocate(journeyId, reqMask, excludedSeatIds);
+                if (alloc.status() == RedisSeatGate.Status.NOT_LOADED) {
+                    seatMaskService.loadIfAbsent(journeyId);
+                    alloc = gate.allocate(journeyId, reqMask, excludedSeatIds);
+                    if (alloc.status() == RedisSeatGate.Status.NOT_LOADED) {
+                        throw new GateUnavailableException(
+                                "Redis seat gate not loaded after loadIfAbsent for journey " + journeyId);
+                    }
+                }
+            } catch (DataAccessException e) {
+                throw new GateUnavailableException("Redis seat gate unavailable", e);
+            }
+
+            if (alloc.status() == RedisSeatGate.Status.NONE) {
+                throw new SoldOutException("No available seats for the requested segment");
+            }
+
+            long seatId = alloc.seatId();
+            SeatInfo chosenSeat = seatById.get(seatId);
+            if (chosenSeat == null) {
+                safeRelease(gate, journeyId, seatId, reqMask);
+                excludedSeatIds.add(seatId);
+                driftCounter.increment();
+                log.warn("Redis-DB drift: unknown seat {} returned for journey {}; excluding and retrying",
+                        seatId, journeyId);
+                continue;
+            }
+
+            try {
+                // Note: if the process dies between Redis allocate and the DB commit,
+                // Redis holds a seat the DB does not; reconcile repairs it.
+                // TODO(B06/B07): cancel and expiry will call gate.release(journeyId, seatId, reqMask).
+                return bookingAttemptService.tryAllocate(
+                        journeyId,
+                        userId,
+                        idempotencyKey,
+                        from,
+                        to,
+                        chosenSeat.id(),
+                        chosenSeat.coach(),
+                        chosenSeat.seatNo(),
+                        price
+                );
+            } catch (DuplicateKeyException e) {
+                safeRelease(gate, journeyId, seatId, reqMask);
+                excludedSeatIds.add(seatId);
+                driftCounter.increment();
+                log.warn("Redis-DB drift detected for journey {} seat {} (reqMask={}); releasing in Redis and retrying",
+                        journeyId, seatId, reqMask);
+            } catch (DataIntegrityViolationException e) {
+                if (isDuplicateKeyViolation(e)) {
+                    safeRelease(gate, journeyId, seatId, reqMask);
+                    excludedSeatIds.add(seatId);
+                    driftCounter.increment();
+                    log.warn("Redis-DB drift detected for journey {} seat {} (reqMask={}); releasing in Redis and retrying",
+                            journeyId, seatId, reqMask);
+                } else {
+                    safeRelease(gate, journeyId, seatId, reqMask);
+                    throw e;
+                }
+            } catch (ConflictingBookingException e) {
+                safeRelease(gate, journeyId, seatId, reqMask);
+                throw e;
+            } catch (ConcurrencyFailureException e) {
+                safeRelease(gate, journeyId, seatId, reqMask);
+                lockTimeoutRetries = retryOrThrowLockTimeout(lockTimeoutRetries);
+            } catch (Exception e) {
+                safeRelease(gate, journeyId, seatId, reqMask);
+                if (isLockContentionException(e)) {
+                    lockTimeoutRetries = retryOrThrowLockTimeout(lockTimeoutRetries);
+                } else {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private void safeRelease(RedisSeatGate gate, long journeyId, long seatId, long reqMask) {
+        try {
+            gate.release(journeyId, seatId, reqMask);
+        } catch (Exception releaseEx) {
+            log.warn("Failed to release seat {} on journey {} during compensation: {}",
+                    seatId, journeyId, releaseEx.getMessage());
+        }
+    }
+
+    private int retryOrThrowLockTimeout(int lockTimeoutRetries) {
+        int next = lockTimeoutRetries + 1;
+        if (next > MAX_LOCK_TIMEOUT_RETRIES) {
+            throw new LockTimeoutException("Seat allocation failed due to lock contention after "
+                    + MAX_LOCK_TIMEOUT_RETRIES + " retries");
+        }
+        try {
+            Thread.sleep(ThreadLocalRandom.current().nextInt(5, 25));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return next;
+    }
+
+    private BookingResponse bookWithDbGate(
+            long journeyId,
+            Long userId,
+            String idempotencyKey,
+            int from,
+            int to,
+            long reqMask,
+            List<SeatInfo> seats,
+            BigDecimal price
+    ) {
         Set<Long> triedSeats = new HashSet<>();
         int lockTimeoutRetries = 0;
 
@@ -137,7 +314,7 @@ public class BookingService {
                         seatMasks[idx] |= (1L << segmentIndex);
                     }
                 },
-                journey.getId()
+                journeyId
             );
 
             // findFirstFreeSeat. -1 -> 409 SOLD_OUT.
@@ -151,7 +328,7 @@ public class BookingService {
             // b. In ONE new transaction: insert booking and seat_allocations rows in ASCENDING segment_index order.
             try {
                 return bookingAttemptService.tryAllocate(
-                    journey.getId(),
+                    journeyId,
                     userId,
                     idempotencyKey,
                     from,
@@ -176,26 +353,10 @@ public class BookingService {
             } catch (ConcurrencyFailureException e) {
                 // On a deadlock or lock-timeout: roll back and retry from (a) without adding to triedSeats,
                 // at most 3 such retries per request, then fail with 503 and a clear error code (never SOLD_OUT).
-                lockTimeoutRetries++;
-                if (lockTimeoutRetries > 3) {
-                    throw new LockTimeoutException("Seat allocation failed due to lock contention after 3 retries");
-                }
-                try {
-                    Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(5, 25));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
+                lockTimeoutRetries = retryOrThrowLockTimeout(lockTimeoutRetries);
             } catch (Exception e) {
                 if (isLockContentionException(e)) {
-                    lockTimeoutRetries++;
-                    if (lockTimeoutRetries > 3) {
-                        throw new LockTimeoutException("Seat allocation failed due to lock contention after 3 retries");
-                    }
-                    try {
-                        Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(5, 25));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
+                    lockTimeoutRetries = retryOrThrowLockTimeout(lockTimeoutRetries);
                 } else {
                     throw e;
                 }

@@ -34,3 +34,7 @@ spring:
 
 jwt:
   secret: test-secret-key-for-integration-tests-32ch
+
+seatrush:
+  booking:
+    gate: db

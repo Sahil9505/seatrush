@@ -22,7 +22,7 @@ Ideal result: exactly 10 bookings and 0 double-allocated seat-segments (50 seat-
 | B03 DB-correct (retry loop + composite PK) | 5 rounds, all green | 10 | 90 | n/a | 0 |
 | B03 logic, PK dropped (break-it) | round 1 | 100 (Test 1 and 3; expected 10) | 0 | n/a | 47 (Test 2) |
 | B04 claim skipped (break-it) | round 1 | test fails: unexpected SoldOutException (one user took seats in parallel) | n/a | n/a | n/a |
-| B05 Redis-gated |  |  |  |  |  |
+| B05 Redis-gated (8 tests, 5 rounds) | all green | 10 | 90 | n/a | 0 |
 
 Notes:
 - Naive without the constraint sold the same 10 seats to up to 100 users.

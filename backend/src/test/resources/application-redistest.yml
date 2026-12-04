@@ -1,0 +1,13 @@
+spring:
+  autoconfigure:
+    exclude: []
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+seatrush:
+  booking:
+    gate: redis
+  redis:
+    key-prefix: "cc:${random.uuid}:"

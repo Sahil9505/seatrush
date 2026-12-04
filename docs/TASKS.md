@@ -21,8 +21,9 @@ Strongest model: B01, B03, B05, B07, B08, K2. Cheaper model for the rest.
       shows double allocation. This is the "before" in the before/after story.
 - [x] B03 DB-correct booking: HELD booking and seat_allocations rows in one transaction, unique-constraint
       safety net, conflict -> clean 409. Concurrency test on MySQL (profile mysqltest).
-- [ ] B04 Idempotency (header, store, replay, 422 on body mismatch).
-- [ ] B05 Redis: per-journey seat-mask hash, Lua allocate and release, compensation when the DB insert fails,
+- [x] B04 Idempotency (header, store, replay, 422 on body mismatch).
+- [x] B04b Serialize bookings per user (per-user FOR UPDATE lock + in-transaction overlap check, D15).
+- [x] B05 Redis: per-journey seat-mask hash, Lua allocate and release, compensation when the DB insert fails,
       reconcile on startup and via admin endpoint.
 - [ ] K1 First k6 run: opening-minute rush, 2,000 users, with verify.sql (zero overlapping allocations).
       Record naive vs DB-correct vs Redis-gated in docs/RESULTS.md.
